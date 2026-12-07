@@ -1,0 +1,1 @@
+const params=new URLSearchParams(location.search);const selected=products.findIndex(p=>p.id===params.get('product'));if(selected>=0)choose(selected);const panel=params.get('panel');if(panel==='product')Promise.resolve(storeReady).then(detail);if(panel==='account'||panel==='bag'){const openPanel=()=>panel==='account'?account():bag();Promise.resolve(storeReady).then(openPanel)}
