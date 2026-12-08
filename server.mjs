@@ -1,6 +1,5 @@
 import http from 'node:http';
 import pg from 'pg';
-import 'dotenv/config';
 import Razorpay from 'razorpay';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {readFileSync,createReadStream,statSync} from 'node:fs';
@@ -8,14 +7,33 @@ import {resolve,extname,dirname,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomBytes,scryptSync,timingSafeEqual,createHash} from 'node:crypto';
 import vm from 'node:vm';
-const razorpay = new Razorpay({
-    key_id: process.env.RAZORPAY_KEY_ID,
-    key_secret: process.env.RAZORPAY_KEY_SECRET
-});
+let razorpay;
+
+function getRazorpay() {
+    if (!process.env.RAZORPAY_KEY_ID ||
+        !process.env.RAZORPAY_KEY_SECRET) {
+        throw new Error('Razorpay credentials are missing');
+    }
+
+    if (!razorpay) {
+        razorpay = new Razorpay({
+            key_id: process.env.RAZORPAY_KEY_ID,
+            key_secret: process.env.RAZORPAY_KEY_SECRET
+        });
+    }
+
+    return razorpay;
+}
 const base=dirname(fileURLToPath(import.meta.url)), root=resolve(base,'public');
 const catalog=vm.runInNewContext(readFileSync(root+'/catalog.js','utf8')+'\nproducts');
-const pool = new pg.Pool({connectionString:process.env.DATABASE_URL, max:3, connectionTimeoutMillis:10000, idleTimeoutMillis:10000});
-const context = new AsyncLocalStorage();
+if (process.env.DATABASE_URL) {
+    const dbUrl = new URL(process.env.DATABASE_URL);
+
+    console.log("Database hostname:", dbUrl.hostname);
+    console.log("Database name:", dbUrl.pathname);
+} else {
+    console.error("DATABASE_URL is missing");
+}const context = new AsyncLocalStorage();
 const query = (sql,args=[]) => {let i=0;return (context.getStore()||pool).query(sql.replace(/\?/g,()=>'$'+(++i)),args)};
 const db = {prepare(sql){return {async get(...args){return (await query(sql,args)).rows[0]},async all(...args){return (await query(sql,args)).rows},async run(...args){return query(sql,args)}}}};
 let ready;
