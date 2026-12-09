@@ -5,8 +5,13 @@ import {AsyncLocalStorage} from 'node:async_hooks';
 import {readFileSync,createReadStream,statSync} from 'node:fs';
 import {resolve,extname,dirname,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {randomBytes,scryptSync,timingSafeEqual,createHash} from 'node:crypto';
-import vm from 'node:vm';
+import {
+    randomBytes,
+    scryptSync,
+    timingSafeEqual,
+    createHash,
+    createHmac
+} from 'node:crypto';import vm from 'node:vm';
 let razorpay;
 
 function getRazorpay() {
@@ -33,7 +38,15 @@ if (process.env.DATABASE_URL) {
     console.log("Database name:", dbUrl.pathname);
 } else {
     console.error("DATABASE_URL is missing");
-}const context = new AsyncLocalStorage();
+}
+
+const pool = new pg.Pool({
+    connectionString: process.env.DATABASE_URL,
+    max: 3,
+    connectionTimeoutMillis: 10000,
+    idleTimeoutMillis: 10000
+});
+const context = new AsyncLocalStorage();
 const query = (sql,args=[]) => {let i=0;return (context.getStore()||pool).query(sql.replace(/\?/g,()=>'$'+(++i)),args)};
 const db = {prepare(sql){return {async get(...args){return (await query(sql,args)).rows[0]},async all(...args){return (await query(sql,args)).rows},async run(...args){return query(sql,args)}}}};
 let ready;
@@ -64,6 +77,261 @@ let u=await user(req);if(!u)throw fail('Sign in first',401);
 if(p==='/api/cart'&&m==='GET')return json(res,await rows(u.id));
 if(p==='/api/cart'&&m==='POST'){let b=await body(req);if(!['S','M','L','XL'].includes(b.size)||!catalog.some(x=>x.id===b.product_id)||!Number.isInteger(b.quantity)||b.quantity<0||b.quantity>20)throw fail('Invalid cart item');if(!b.quantity)await db.prepare('DELETE FROM cart WHERE user_id=? AND product_id=? AND size=?').run(u.id,b.product_id,b.size);else await db.prepare('INSERT INTO cart VALUES(?,?,?,?) ON CONFLICT(user_id,product_id,size) DO UPDATE SET quantity=excluded.quantity').run(u.id,b.product_id,b.size,b.quantity);return json(res,await rows(u.id))}
 if(p==='/api/orders'&&m==='GET')return json(res,await db.prepare('SELECT id,total,status,created FROM orders WHERE user_id=? ORDER BY id DESC').all(u.id));
+if (p === '/api/payment/create' && m === 'POST') {
+
+    const b = await body(req);
+    const address = String(b.address || '').trim();
+
+    if (address.length < 10 || address.length > 500) {
+        throw fail('Enter a valid delivery address');
+    }
+
+    // Retrieve the authenticated user's cart
+    const items = await rows(u.id);
+
+    if (!items.length) {
+        throw fail('Shopping bag is empty');
+    }
+
+    // Calculate total using database prices
+    const total = items.reduce(
+        (sum, item) => sum + item.quantity * item.price,
+        0
+    );
+
+    // Convert rupees into paise
+    const amount = total * 100;
+
+    // Create an order on Razorpay
+    const gateway = getRazorpay();
+
+    const razorpayOrder = await gateway.orders.create({
+        amount: amount,
+        currency: 'INR',
+        receipt: 'ss_' + randomBytes(12).toString('hex')
+    });
+
+    const client = await pool.connect();
+
+    try {
+        await client.query('BEGIN');
+
+        // Create a pending order in our database
+        const orderResult = await client.query(
+            `INSERT INTO orders
+             (user_id, address, total, status)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id`,
+            [u.id, address, total, 'pending_payment']
+        );
+
+        const orderId = orderResult.rows[0].id;
+
+        // Save individual order items
+        for (const item of items) {
+            await client.query(
+                `INSERT INTO order_items
+                 (order_id, product_id, size, quantity, price)
+                 VALUES ($1, $2, $3, $4, $5)`,
+                [
+                    orderId,
+                    item.product_id,
+                    item.size,
+                    item.quantity,
+                    item.price
+                ]
+            );
+        }
+
+        // Save Razorpay order details
+        await client.query(
+            `INSERT INTO payments
+             (order_id, razorpay_order_id,
+              amount, currency, status)
+             VALUES ($1, $2, $3, $4, $5)`,
+            [
+                orderId,
+                razorpayOrder.id,
+                amount,
+                'INR',
+                'pending'
+            ]
+        );
+
+        await client.query('COMMIT');
+
+        return json(res, {
+            order_id: orderId,
+            razorpay_order_id: razorpayOrder.id,
+            amount: amount,
+            currency: 'INR',
+            key_id: process.env.RAZORPAY_KEY_ID,
+            name: u.name,
+            email: u.email
+        }, 201);
+
+    } catch (error) {
+
+        await client.query('ROLLBACK');
+        throw error;
+
+    } finally {
+
+        client.release();
+
+    }
+}
+if (p === '/api/payment/verify' && m === 'POST') {
+
+    const b = await body(req);
+
+    const {
+        razorpay_order_id,
+        razorpay_payment_id,
+        razorpay_signature
+    } = b;
+
+    // Validate required payment details
+    if (!razorpay_order_id ||
+        !razorpay_payment_id ||
+        typeof razorpay_signature !== 'string' ||
+        !/^[a-f0-9]{64}$/i.test(razorpay_signature)) {
+        throw fail('Invalid payment details');
+    }
+
+    // Retrieve payment belonging to the current user
+    const result = await pool.query(
+        `SELECT p.*, o.user_id
+         FROM payments p
+         JOIN orders o ON o.id = p.order_id
+         WHERE p.razorpay_order_id = $1
+         AND o.user_id = $2`,
+        [razorpay_order_id, u.id]
+    );
+
+    if (!result.rows.length) {
+        throw fail('Payment order not found', 404);
+    }
+
+    const payment = result.rows[0];
+
+    // Generate the expected signature
+    const expectedSignature = createHmac(
+        'sha256',
+        process.env.RAZORPAY_KEY_SECRET
+    )
+    .update(
+        payment.razorpay_order_id + '|' +
+        razorpay_payment_id
+    )
+    .digest('hex');
+
+    // Secure signature comparison
+    const signatureValid = timingSafeEqual(
+        Buffer.from(expectedSignature, 'hex'),
+        Buffer.from(razorpay_signature, 'hex')
+    );
+
+    if (!signatureValid) {
+        throw fail('Payment signature verification failed');
+    }
+
+    // Independently retrieve payment from Razorpay
+    const gateway = getRazorpay();
+
+    const gatewayPayment =
+        await gateway.payments.fetch(razorpay_payment_id);
+
+    // Verify order, amount and currency
+    if (
+        gatewayPayment.order_id !== payment.razorpay_order_id ||
+        gatewayPayment.amount !== Number(payment.amount) ||
+        gatewayPayment.currency !== payment.currency
+    ) {
+        throw fail('Payment details do not match');
+    }
+
+    // Confirm payment has been captured
+    if (gatewayPayment.status !== 'captured') {
+        throw fail('Payment capture is pending', 409);
+    }
+
+    const client = await pool.connect();
+
+    try {
+
+        await client.query('BEGIN');
+
+        // Lock payment to prevent duplicate processing
+        const locked = await client.query(
+            `SELECT status, razorpay_payment_id
+             FROM payments
+             WHERE id = $1
+             FOR UPDATE`,
+            [payment.id]
+        );
+
+        if (locked.rows[0].status === 'paid') {
+
+            if (
+                locked.rows[0].razorpay_payment_id !==
+                razorpay_payment_id
+            ) {
+                throw fail('Order already paid', 409);
+            }
+
+            await client.query('COMMIT');
+
+            return json(res, {
+                success: true,
+                order_id: payment.order_id,
+                status: 'paid'
+            });
+        }
+
+        // Update the payment record
+        await client.query(
+            `UPDATE payments
+             SET razorpay_payment_id = $1,
+                 razorpay_signature = $2,
+                 status = 'paid',
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $3`,
+            [
+                razorpay_payment_id,
+                razorpay_signature,
+                payment.id
+            ]
+        );
+
+        // Mark the customer order as paid
+        await client.query(
+            `UPDATE orders
+             SET status = 'paid'
+             WHERE id = $1 AND user_id = $2`,
+            [payment.order_id, u.id]
+        );
+
+        await client.query('COMMIT');
+
+        return json(res, {
+            success: true,
+            message: 'Payment verified successfully',
+            order_id: payment.order_id,
+            status: 'paid'
+        });
+
+    } catch (error) {
+
+        await client.query('ROLLBACK');
+        throw error;
+
+    } finally {
+
+        client.release();
+
+    }
+}
 if(p==='/api/orders'&&m==='POST'){let b=await body(req),address=String(b.address||'').trim();if(address.length<10||address.length>500)throw fail('Enter a delivery address (10–500 characters)');const client=await pool.connect();try{return await context.run(client,async()=>{await client.query('BEGIN');await client.query('SELECT id FROM users WHERE id=$1 FOR UPDATE',[u.id]);let items=await rows(u.id);if(!items.length)throw fail('Bag is empty');let total=items.reduce((a,x)=>a+x.quantity*x.price,0);let {id}=await db.prepare('INSERT INTO orders(user_id,address,total) VALUES(?,?,?) RETURNING id').get(u.id,address,total);for(let x of items)await db.prepare('INSERT INTO order_items VALUES(?,?,?,?,?)').run(id,x.product_id,x.size,x.quantity,x.price);await db.prepare('DELETE FROM cart WHERE user_id=?').run(u.id);await client.query('COMMIT');return json(res,{id,total,status:'placed_demo'},201)})}catch(e){await client.query('ROLLBACK');throw e}finally{client.release()}}
 throw fail('Not found',404)}catch(e){if(e.code==='23505')return json(res,{error:'Email already registered'},409);if(!e.status)console.error(e);json(res,{error:e.status?e.message:'Server error'},e.status||500)}});
 server.listen(Number(process.env.PORT||3000),'0.0.0.0',()=>console.log('OUTERFORM running at http://localhost:'+server.address().port));
